@@ -11,24 +11,24 @@ jobs:
       - name: Enable RDP and firewall
         shell: powershell
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 0 -Force
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' UserAuthentication 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' SecurityLayer 0
           netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
           netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
 
       - name: Create XService user
         shell: powershell
         run: |
-          $pass = -join ((33..126) | Get-Random -Count 20 | ForEach-Object {[char]$_})
+          $pass = -join ((33..126) | Get-Random -Count 20 | % {[char]$_})
           $sec  = ConvertTo-SecureString $pass -AsPlainText -Force
-          if (Get-LocalUser -Name "XService" -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name "XService" -Password $sec -PasswordNeverExpires:$true
+          if (Get-LocalUser -Name XService -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name XService -Password $sec -PasswordNeverExpires:$true
           } else {
-            New-LocalUser -Name "XService" -Password $sec -PasswordNeverExpires:$true -AccountNeverExpires:$true
+            New-LocalUser -Name XService -Password $sec -PasswordNeverExpires:$true -AccountNeverExpires:$true
           }
-          Add-LocalGroupMember -Group "Administrators" -Member "XService" -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "XService" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember Administrators XService -ErrorAction SilentlyContinue
+          Add-LocalGroupMember "Remote Desktop Users" XService -ErrorAction SilentlyContinue
           echo "RDP_USER=XService" >> $env:GITHUB_ENV
           echo "RDP_PASS=$pass"   >> $env:GITHUB_ENV
 
@@ -37,62 +37,72 @@ jobs:
         run: |
           $msi = "$env:TEMP\tailscale.msi"
           Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.88.4-amd64.msi" -OutFile $msi
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Start-Process msiexec.exe -ArgumentList "/i","`"$msi`"","/quiet","/norestart" -Wait
           Remove-Item $msi -Force
 
       - name: Connect Tailscale
         shell: powershell
         run: |
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname="xsvc-${{ github.run_id }}"
-          $ip = $null
-          for ($i=0; $i -lt 30 -and -not $ip; $i++) {
-            Start-Sleep -Seconds 5
+          for ($i=0; $i -lt 30; $i++) {
             $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+            if ($ip) { echo "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV; break }
+            Start-Sleep 5
           }
-          if (-not $ip) { throw "Tailscale IPv4 not available." }
-          echo "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+          if (-not $ip) { throw "No Tailscale IP" }
 
       - name: Initialize XService profile
         shell: powershell
         run: |
-          $u    = $env:RDP_USER
-          $pSec = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
-          $cred = New-Object System.Management.Automation.PSCredential($u,$pSec)
-          Start-Process -FilePath "cmd.exe" -Credential $cred -ArgumentList "/c whoami" -WindowStyle Hidden -Wait
-          $sid = (Get-LocalUser -Name $u).Sid.Value
-          $profKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
-          $profilePath = (Get-ItemProperty -Path $profKey -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
-          if (-not $profilePath) { $profilePath = "C:\Users\$u" }
-          if (-not (Test-Path $profilePath)) { New-Item -ItemType Directory -Path $profilePath -Force | Out-Null }
-          $ntuser = Join-Path $profilePath "NTUSER.DAT"
-          for ($i=0; $i -lt 20 -and -not (Test-Path $ntuser); $i++) { Start-Sleep -Seconds 3 }
-          if (-not (Test-Path $ntuser)) { throw "NTUSER.DAT not found." }
-          echo "XSVC_PROFILE_PATH=$profilePath" >> $env:GITHUB_ENV
+          $u=$env:RDP_USER; $p=ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          $cred=New-Object PSCredential($u,$p)
+          Start-Process cmd.exe -Credential $cred -ArgumentList "/c whoami" -WindowStyle Hidden -Wait
+          $sid=(Get-LocalUser -Name $u).Sid.Value
+          $profKey="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+          $profilePath=(Get-ItemProperty -Path $profKey -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
+          if (-not $profilePath) { $profilePath="C:\Users\$u" }
+          $ntuser=Join-Path $profilePath "NTUSER.DAT"
+          for ($i=0; $i -lt 20 -and -not (Test-Path $ntuser); $i++) { Start-Sleep 3 }
+          if (-not (Test-Path $ntuser)) { throw "NTUSER.DAT missing" }
           echo "XSVC_NTUSER=$ntuser" >> $env:GITHUB_ENV
 
-      - name: Apply appearance to XService
+      - name: Apply appearance
         shell: powershell
         run: |
-          $ntuser = $env:XSVC_NTUSER
-          if (-not (Test-Path $ntuser)) { throw "NTUSER.DAT missing." }
-          $loaded = $false
-          try {
-            reg load HKU\XHive "$ntuser"
-            if ($LASTEXITCODE -eq 0) { $loaded = $true }
-          } catch {}
-          if (-not $loaded) { throw "Failed to load hive." }
-          reg add "HKU\XHive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v TaskbarAl /t REG_DWORD /d 0 /f
-          reg add "HKU\XHive\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v AppsUseLightTheme /t REG_DWORD /d 0 /f
-          reg add "HKU\XHive\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v SystemUsesLightTheme /t REG_DWORD /d 0 /f
-          reg add "HKU\XHive\Software\Microsoft\Windows\CurrentVersion\Search" /v SearchboxTaskbarMode /t REG_DWORD /d 0 /f
-          reg add "HKU\XHive\Control Panel\Colors" /v Background /t REG_SZ /d "0 0 0" /f
-          reg add "HKU\XHive\Control Panel\Desktop" /v Wallpaper /t REG_SZ /d "" /f
+          $ntuser=$env:XSVC_NTUSER
+          reg load HKU\XHive "$ntuser"
+          reg import "$env:TEMP\xsvc-tweaks.reg"
           reg unload HKU\XHive
+        env:
+          XSVC_NTUSER: ${{ env.XSVC_NTUSER }}
+        continue-on-error: false
+
+      - name: Write tweaks file
+        shell: powershell
+        run: |
+          @"
+          Windows Registry Editor Version 5.00
+
+          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
+          "TaskbarAl"=dword:00000000
+
+          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize]
+          "AppsUseLightTheme"=dword:00000000
+          "SystemUsesLightTheme"=dword:00000000
+
+          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Search]
+          "SearchboxTaskbarMode"=dword:00000000
+
+          [HKEY_USERS\XHive\Control Panel\Colors]
+          "Background"="0 0 0"
+
+          [HKEY_USERS\XHive\Control Panel\Desktop]
+          "Wallpaper"=""
+          "@ | Out-File "$env:TEMP\xsvc-tweaks.reg" -Encoding ASCII
 
       - name: Ensure explorer start
         shell: powershell
-        run: |
-          schtasks /Create /RU $env:RDP_USER /SC ONLOGON /TN "StartExplorer" /TR "explorer.exe" /F
+        run: schtasks /Create /RU $env:RDP_USER /SC ONLOGON /TN "StartExplorer" /TR "explorer.exe" /F
 
       - name: Output and keep alive
         shell: powershell
@@ -100,7 +110,4 @@ jobs:
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: $env:RDP_USER"
           Write-Host "Password: $env:RDP_PASS"
-          while ($true) {
-            Write-Host "[$(Get-Date)] Active"
-            Start-Sleep -Seconds 300
-          }
+          while ($true) { Write-Host "[$(Get-Date)] Active"; Start-Sleep 300 }
