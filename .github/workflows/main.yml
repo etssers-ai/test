@@ -57,48 +57,6 @@ jobs:
           $u=$env:RDP_USER; $p=ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
           $cred=New-Object PSCredential($u,$p)
           Start-Process cmd.exe -Credential $cred -ArgumentList "/c whoami" -WindowStyle Hidden -Wait
-          $sid=(Get-LocalUser -Name $u).Sid.Value
-          $profKey="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
-          $profilePath=(Get-ItemProperty -Path $profKey -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
-          if (-not $profilePath) { $profilePath="C:\Users\$u" }
-          $ntuser=Join-Path $profilePath "NTUSER.DAT"
-          for ($i=0; $i -lt 20 -and -not (Test-Path $ntuser); $i++) { Start-Sleep 3 }
-          if (-not (Test-Path $ntuser)) { throw "NTUSER.DAT missing" }
-          echo "XSVC_NTUSER=$ntuser" >> $env:GITHUB_ENV
-
-      - name: Apply appearance
-        shell: powershell
-        run: |
-          $ntuser=$env:XSVC_NTUSER
-          reg load HKU\XHive "$ntuser"
-          reg import "$env:TEMP\xsvc-tweaks.reg"
-          reg unload HKU\XHive
-        env:
-          XSVC_NTUSER: ${{ env.XSVC_NTUSER }}
-        continue-on-error: false
-
-      - name: Write tweaks file
-        shell: powershell
-        run: |
-          @"
-          Windows Registry Editor Version 5.00
-
-          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced]
-          "TaskbarAl"=dword:00000000
-
-          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize]
-          "AppsUseLightTheme"=dword:00000000
-          "SystemUsesLightTheme"=dword:00000000
-
-          [HKEY_USERS\XHive\Software\Microsoft\Windows\CurrentVersion\Search]
-          "SearchboxTaskbarMode"=dword:00000000
-
-          [HKEY_USERS\XHive\Control Panel\Colors]
-          "Background"="0 0 0"
-
-          [HKEY_USERS\XHive\Control Panel\Desktop]
-          "Wallpaper"=""
-          "@ | Out-File "$env:TEMP\xsvc-tweaks.reg" -Encoding ASCII
 
       - name: Ensure explorer start
         shell: powershell
